@@ -1,0 +1,400 @@
+window.__ModuleLoader__.load({
+  id: '@local/account-balance',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+
+    const NS = 'account.balance';
+    const POLL_INTERVAL_MS = 60_000;
+
+    const en = {
+      label: 'Balance',
+      bonus: 'Bonus balance',
+      unavailable: 'Balance is unavailable right now',
+    };
+    const zh = {
+      label: '余额',
+      bonus: '赠送余额',
+      unavailable: '暂时无法读取余额',
+    };
+
+    /** Format one Platform wallet amount as currency text with two fraction digits. */
+    function formatCurrency(value, currency, locale) {
+      try {
+        return new Intl.NumberFormat(locale, {
+          style: 'currency',
+          currency,
+          currencyDisplay: 'narrowSymbol',
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format(value);
+      } catch {
+        return `${value.toFixed(2)} ${currency}`;
+      }
+    }
+
+    const AMOUNT_GRAMMAR = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
+
+    /**
+     * Read a Platform decimal wallet string as exact integer cents.
+     * BigInt division avoids the float error that turns 19.99 into 19.98.
+     * @returns truncated and half-up-rounded magnitudes, plus whether the value is nonzero.
+     */
+    function parseAmount(raw) {
+      const match = AMOUNT_GRAMMAR.exec(String(raw).trim());
+      if (match === null) return null;
+      const negative = match[1] === '-';
+      const intPart = match[2] ?? '';
+      const fractionPart = match[3] ?? '';
+      if (intPart === '' && fractionPart === '') return null;
+      const exponent = match[4] === undefined ? 0 : Number(match[4]);
+      if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 30) return null;
+      const digits = (intPart + fractionPart).replace(/^0+/, '');
+      if (digits.length > 40) return null;
+      const magnitude = BigInt(digits === '' ? '0' : digits);
+      const shift = exponent - fractionPart.length + 2;
+      if (shift >= 0) {
+        const cents = magnitude * 10n ** BigInt(shift);
+        return { negative, nonzero: magnitude > 0n, trunc: cents, round: cents };
+      }
+      const divisor = 10n ** BigInt(-shift);
+      const trunc = magnitude / divisor;
+      const remainder = magnitude % divisor;
+      return {
+        negative,
+        nonzero: magnitude > 0n,
+        trunc,
+        round: remainder * 2n >= divisor ? trunc + 1n : trunc,
+      };
+    }
+
+    /**
+     * Format a wallet the way the account page does: positive amounts truncate
+     * to cents, negative amounts round (never below one cent of magnitude), and a
+     * positive sub-cent amount reads as less than one cent.
+     */
+    function formatWallet(wallet, locale) {
+      const amount = parseAmount(wallet.balance);
+      if (amount === null) return null;
+      let cents = amount.negative ? amount.round : amount.trunc;
+      if (amount.nonzero && cents === 0n) {
+        if (!amount.negative) return `<${formatCurrency(0.01, wallet.currency, locale)}`;
+        cents = 1n;
+      }
+      return formatCurrency(
+        Number(amount.negative ? -cents : cents) / 100,
+        wallet.currency,
+        locale,
+      );
+    }
+
+    function positive(wallet) {
+      const amount = parseAmount(wallet.balance);
+      return amount !== null && amount.nonzero && !amount.negative;
+    }
+
+    /** A whole positive cent or more; a sub-cent remainder should not outrank another wallet. */
+    function meaningful(wallet) {
+      const amount = parseAmount(wallet.balance);
+      return amount !== null && !amount.negative && amount.trunc > 0n;
+    }
+
+    function primaryWallet(wallets) {
+      if (!Array.isArray(wallets) || wallets.length === 0) return null;
+      return wallets.find(wallet => wallet.currency === 'CNY' && meaningful(wallet))
+        ?? wallets.find(meaningful)
+        ?? wallets.find(wallet => wallet.currency === 'CNY')
+        ?? wallets[0];
+    }
+
+    function sameWallets(left, right) {
+      if (left === right) return true;
+      if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+      return left.every((wallet, index) => wallet.currency === right[index].currency
+        && wallet.balance === right[index].balance);
+    }
+
+    function sameSnapshot(left, right) {
+      if (left.status !== right.status) return false;
+      if (left.status !== 'ready') return true;
+      // The timestamp moves on every successful read, so the tooltip never claims
+      // a stale freshness; one re-render per poll is the cost of that honesty.
+      return left.updatedAt === right.updatedAt
+        && sameWallets(left.wallets, right.wallets)
+        && sameWallets(left.bonusWallets, right.bonusWallets);
+    }
+
+    /** Account wallet state for the sidebar foot; it never renders account credentials or tokens. */
+    function createBalanceStore(ctx) {
+      let snapshot = { status: 'loading' };
+      const listeners = new Set();
+      let inFlight;
+      let stopped = false;
+      let accountWait;
+      // Bumped whenever the account may have changed; a read started under an older
+      // epoch is discarded instead of publishing a previous account's balance.
+      let epoch = 0;
+      let followUp = false;
+
+      // The account page already owns the one account stream, so its sign-in state
+      // decides whether a wallet read is worth sending at all.
+      const accountUi = ctx.get('accountUi');
+
+      const accountView = () => {
+        try {
+          return accountUi?.getSnapshot?.()?.view;
+        } catch {
+          return undefined;
+        }
+      };
+
+      const publish = next => {
+        if (stopped || sameSnapshot(snapshot, next)) return;
+        snapshot = next;
+        for (const listener of [...listeners]) listener();
+      };
+
+      const source = {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+      };
+
+      const clientMetadata = () => ({
+        version: typeof globalThis.__DSH_BOOT__?.release?.version === 'string'
+          ? globalThis.__DSH_BOOT__.release.version
+          : '0.0.0',
+        locale: ctx.locale.getSnapshot().active,
+        timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+      });
+
+      const refresh = () => {
+        if (stopped) return Promise.resolve();
+        if (inFlight !== undefined) {
+          // An account change or reconnect arrived mid-read: read once more when it settles.
+          followUp = true;
+          return inFlight;
+        }
+        if (accountUi !== undefined) {
+          const view = accountView();
+          // No account frame yet: the account stream may still be starting, so poll
+          // the local snapshot instead of sending a wallet read for a signed-out page.
+          if (view === undefined) {
+            if (accountWait === undefined) {
+              accountWait = window.setTimeout(() => {
+                accountWait = undefined;
+                refresh();
+              }, 1000);
+            }
+            return Promise.resolve();
+          }
+          if (view.status === 'signed-out') {
+            publish({ status: 'signed-out' });
+            return Promise.resolve();
+          }
+        }
+        if (accountWait !== undefined) {
+          window.clearTimeout(accountWait);
+          accountWait = undefined;
+        }
+        const generation = epoch;
+        const run = (async () => {
+          let outcome;
+          try {
+            outcome = await ctx.remote.account.getBalance(clientMetadata());
+          } catch {
+            outcome = undefined;
+          }
+          // A sign-out, sign-in, or reconnect during the read invalidates this answer.
+          if (stopped || generation !== epoch) return;
+          if (!outcome || !outcome.ok) { publish({ status: 'error' }); return; }
+          const value = outcome.value;
+          if (value === null || value === undefined) { publish({ status: 'signed-out' }); return; }
+          if (value.status !== 'ready') { publish({ status: 'error' }); return; }
+          publish({
+            status: 'ready',
+            wallets: value.value,
+            bonusWallets: value.bonusWallets,
+            updatedAt: Date.now(),
+          });
+        })();
+        const tracked = run.finally(() => {
+          if (inFlight === tracked) inFlight = undefined;
+          if (followUp && !stopped) {
+            followUp = false;
+            refresh();
+          }
+        });
+        inFlight = tracked;
+        return tracked;
+      };
+
+      const start = () => {
+        refresh();
+        const timer = window.setInterval(refresh, POLL_INTERVAL_MS);
+        return () => {
+          stopped = true;
+          window.clearInterval(timer);
+          if (accountWait !== undefined) {
+            window.clearTimeout(accountWait);
+            accountWait = undefined;
+          }
+          listeners.clear();
+        };
+      };
+
+      /** Follow a sign-in, sign-out, or credential change reported by the account page. */
+      const sync = () => {
+        if (stopped) return;
+        epoch += 1;
+        if (accountUi !== undefined && accountView()?.status === 'signed-out') {
+          publish({ status: 'signed-out' });
+          return;
+        }
+        refresh();
+      };
+
+      return { source, refresh, start, sync };
+    }
+
+    // The account row belongs to the official account plugin and exposes no inline
+    // seat, so the balance is placed on that row from the footer-action row that sits
+    // directly above it. The wrapper reserves no height and pins to the bottom of the
+    // footer row, so its top edge is the account row's top edge; the pill then moves
+    // down half of the 44px signed-in row and hugs the right edge.
+    const wrapperStyle = {
+      boxSizing: 'border-box',
+      position: 'relative',
+      flex: 'none',
+      width: '100%',
+      height: 0,
+      alignSelf: 'flex-end',
+    };
+
+    const pillStyle = {
+      position: 'absolute',
+      // The settings trigger row adds a 4px top margin; its 44px account row then
+      // centres this 16px line at 4 + 22 = 26px from the wrapper's top edge.
+      top: '18px',
+      right: '12px',
+      display: 'flex',
+      alignItems: 'baseline',
+      gap: '6px',
+      fontSize: '12px',
+      lineHeight: '16px',
+      color: 'var(--dsw-alias-label-secondary)',
+      whiteSpace: 'nowrap',
+      // The account button owns this row: keep it clickable through the balance.
+      pointerEvents: 'none',
+      zIndex: 1,
+      userSelect: 'none',
+      WebkitUserSelect: 'none',
+    };
+
+    const labelStyle = {
+      whiteSpace: 'nowrap',
+      overflow: 'hidden',
+      textOverflow: 'ellipsis',
+    };
+
+    const amountStyle = {
+      color: 'var(--dsw-alias-label-primary)',
+      fontWeight: 500,
+      fontVariantNumeric: 'tabular-nums',
+      fontFeatureSettings: '"tnum"',
+      whiteSpace: 'nowrap',
+    };
+
+    // The pill takes no pointer events, so the failure reason travels with the row
+    // as text a screen reader still reads.
+    const srOnlyStyle = {
+      position: 'absolute',
+      width: '1px',
+      height: '1px',
+      overflow: 'hidden',
+      clip: 'rect(0 0 0 0)',
+      whiteSpace: 'nowrap',
+    };
+
+    /**
+     * Balance shown at the right end of the account row, beside the account name.
+     * It is presentational: the account menu still owns sign-in and sign-out, the
+     * 56px rail hides it, and the pill does not take pointer events.
+     */
+    function BalanceRow({ wide, t, useBalance, currentLocale }) {
+      const state = useBalance(value => value);
+      if (!wide) return null;
+      if (state.status === 'loading' || state.status === 'signed-out') return null;
+
+      if (state.status !== 'ready') {
+        return h('div', { style: wrapperStyle },
+          h('div', { style: pillStyle },
+            h('span', { style: labelStyle }, t('label')),
+            h('span', { style: amountStyle }, '—'),
+            h('span', { style: srOnlyStyle }, t('unavailable'))));
+      }
+
+      const locale = currentLocale();
+      const wallets = Array.isArray(state.wallets) ? state.wallets : [];
+      const bonusWallets = Array.isArray(state.bonusWallets) ? state.bonusWallets : [];
+      const primary = primaryWallet(wallets);
+      const bonus = bonusWallets.find(positive) ?? null;
+
+      let label = t('label');
+      let amount = primary === null ? null : formatWallet(primary, locale);
+      // A wallet list without a recharge balance is not a failure: show bonus credit
+      // under its own label instead of the dash that marks a failed read.
+      if (amount === null && bonus !== null) {
+        label = t('bonus');
+        amount = formatWallet(bonus, locale);
+      }
+      if (amount === null) return null;
+
+      return h('div', { style: wrapperStyle },
+        h('div', { style: pillStyle },
+          h('span', { style: labelStyle }, label),
+          h('span', { style: amountStyle }, amount)));
+    }
+
+    const inject = ['slots', 'locale', 'remote', 'remote.account', 'remoteAccess', 'accountUi'];
+
+    function apply(ctx) {
+      ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'account-balance: dictionaries');
+      const t = ctx.locale.bind(NS);
+
+      ctx.remoteAccess.whenAccess('account/watch', () => {
+        const store = createBalanceStore(ctx);
+        const stop = store.start();
+        const refreshWhenVisible = () => {
+          if (document.visibilityState === 'visible') store.refresh();
+        };
+        const offReset = ctx.on('connection/reset', () => store.sync());
+        const offAccount = ctx.on('account-ui/change', () => store.sync());
+        document.addEventListener('visibilitychange', refreshWhenVisible);
+        window.addEventListener('focus', refreshWhenVisible);
+        const slot = ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
+          name: 'sidebar.footer.action',
+          id: 'account-balance',
+          order: 100,
+          locale: NS,
+          inject: () => ({
+            hooks: { balance: store.source },
+            currentLocale: () => ctx.locale.getSnapshot().active,
+          }),
+        }, BalanceRow));
+        return () => {
+          slot();
+          offReset();
+          offAccount();
+          document.removeEventListener('visibilitychange', refreshWhenVisible);
+          window.removeEventListener('focus', refreshWhenVisible);
+          stop();
+        };
+      });
+    }
+
+    return { inject, apply };
+  },
+});

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Account balance",
+    "description": "Shows the signed-in DeepSeek account balance at the right end of the sidebar's account row, beside the account name. It reads the wallet summary of the existing account session every minute and when the window regains focus; a signed-out client, or one that only has an API key, shows nothing. The 56px rail hides it, a failed read shows a dash, and the balance text does not take clicks, so the account menu stays clickable across the whole row.",
+    "detail": "docs/DETAIL.md"
+  }
+}
