@@ -11,11 +11,13 @@ window.__ModuleLoader__.load({
       label: 'Balance',
       bonus: 'Bonus balance',
       unavailable: 'Balance is unavailable right now',
+      topUp: 'Open the top-up page',
     };
     const zh = {
       label: '余额',
       bonus: '赠送余额',
       unavailable: '暂时无法读取余额',
+      topUp: '打开充值页面',
     };
 
     /** Format one Platform wallet amount as currency text with two fraction digits. */
@@ -328,12 +330,7 @@ window.__ModuleLoader__.load({
       alignSelf: 'flex-end',
     };
 
-    const pillStyle = {
-      position: 'absolute',
-      // The settings trigger row adds a 4px top margin; its 44px account row then
-      // centres this 16px line at 4 + 22 = 26px from the wrapper's top edge.
-      top: '18px',
-      right: '12px',
+    const pillLayout = {
       display: 'flex',
       alignItems: 'baseline',
       gap: '6px',
@@ -341,11 +338,34 @@ window.__ModuleLoader__.load({
       lineHeight: '16px',
       color: 'var(--dsw-alias-label-secondary)',
       whiteSpace: 'nowrap',
-      // The account button owns this row: keep it clickable through the balance.
-      pointerEvents: 'none',
-      zIndex: 1,
       userSelect: 'none',
       WebkitUserSelect: 'none',
+    };
+
+    const pillStyle = {
+      ...pillLayout,
+      position: 'absolute',
+      // The settings trigger row adds a 4px top margin; its 44px account row then
+      // centres this 16px line at 4 + 22 = 26px from the wrapper's top edge.
+      top: '18px',
+      right: '12px',
+      zIndex: 1,
+      // Without a top-up target the account button owns this row: pass clicks through.
+      pointerEvents: 'none',
+    };
+
+    const pillButtonStyle = {
+      ...pillStyle,
+      margin: 0,
+      padding: 0,
+      border: 0,
+      background: 'transparent',
+      color: 'var(--dsw-alias-label-secondary)',
+      fontFamily: 'inherit',
+      textAlign: 'left',
+      appearance: 'none',
+      cursor: 'pointer',
+      pointerEvents: 'auto',
     };
 
     const labelStyle = {
@@ -367,23 +387,34 @@ window.__ModuleLoader__.load({
     // covering a status control. It keeps the inline right edge so it does not jump
     // sideways when a status control appears or goes away.
     const stackedStyle = {
+      ...pillLayout,
       boxSizing: 'border-box',
-      display: 'flex',
-      alignItems: 'baseline',
       justifyContent: 'flex-end',
-      gap: '6px',
       width: '100%',
       minWidth: 0,
       padding: '4px var(--dsh-sidebar-row-padding, 12px) 6px',
-      fontSize: '12px',
-      lineHeight: '16px',
-      color: 'var(--dsw-alias-label-secondary)',
-      userSelect: 'none',
-      WebkitUserSelect: 'none',
     };
 
-    // The pill takes no pointer events, so the failure reason travels with the row
-    // as text a screen reader still reads.
+    const stackedButtonStyle = {
+      ...pillLayout,
+      margin: 0,
+      padding: 0,
+      border: 0,
+      background: 'transparent',
+      color: 'inherit',
+      fontFamily: 'inherit',
+      textAlign: 'left',
+      appearance: 'none',
+      cursor: 'pointer',
+    };
+
+    // A component-local stylesheet keeps the hover and focus affordance of the
+    // clickable amount without importing host primitives.
+    const HOVER_STYLE = '.dsh-account-balance:hover .dsh-account-balance-amount,'
+      + '.dsh-account-balance:focus-visible .dsh-account-balance-amount'
+      + '{text-decoration:underline;text-underline-offset:2px}';
+
+    // Only a failed read needs a spoken reason; the visible row already names itself.
     const srOnlyStyle = {
       position: 'absolute',
       width: '1px',
@@ -395,12 +426,12 @@ window.__ModuleLoader__.load({
 
     /**
      * Balance shown at the right end of the account row, beside the account name.
-     * It is presentational: the account menu still owns sign-in and sign-out, the
-     * 56px rail hides it, and the pill does not take pointer events. When the row's
-     * right end holds the update chip or the connection dot, the balance moves to its
+     * Clicking it opens the Platform top-up page; the account menu still owns sign-in,
+     * sign-out, and the rest of the row. The 56px rail hides it, and when the row's
+     * right end holds the update chip or the connection dot the balance moves to its
      * own line above the row so no status control is covered.
      */
-    function BalanceRow({ wide, t, useBalance, useUpdateOccupied, useConnectionState, currentLocale }) {
+    function BalanceRow({ wide, t, useBalance, useUpdateOccupied, useConnectionState, currentLocale, canTopUp, openTopUp }) {
       const state = useBalance(value => value);
       const updateOccupied = useUpdateOccupied(value => value.occupied);
       const connection = useConnectionState(value => value);
@@ -432,13 +463,32 @@ window.__ModuleLoader__.load({
       }
 
       const content = [
-        h('span', { style: labelStyle }, label),
-        h('span', { style: amountStyle }, amount),
+        h('span', { key: 'label', style: labelStyle }, label),
+        h('span', { key: 'amount', style: amountStyle, className: 'dsh-account-balance-amount' }, amount),
       ];
-      if (failed) content.push(h('span', { style: srOnlyStyle }, t('unavailable')));
+      if (failed) content.push(h('span', { key: 'reason', style: srOnlyStyle }, t('unavailable')));
 
-      if (occupied) return h('div', { style: stackedStyle }, content);
-      return h('div', { style: wrapperStyle }, h('div', { style: pillStyle }, content));
+      const interactive = !failed && canTopUp();
+      const heading = `${label} ${amount}`;
+      const button = style => h('button', {
+        type: 'button',
+        className: 'dsh-account-balance',
+        style,
+        title: `${heading} · ${t('topUp')}`,
+        'aria-label': `${heading}, ${t('topUp')}`,
+        onClick: () => { openTopUp(); },
+      }, content);
+
+      if (occupied) {
+        return h(React.Fragment, null,
+          interactive ? h('style', { key: 'hover' }, HOVER_STYLE) : null,
+          h('div', { style: stackedStyle }, interactive
+            ? button(stackedButtonStyle)
+            : h('span', { style: pillLayout }, content)));
+      }
+      return h('div', { style: wrapperStyle },
+        interactive ? h('style', { key: 'hover' }, HOVER_STYLE) : null,
+        interactive ? button(pillButtonStyle) : h('div', { style: pillStyle }, content));
     }
 
     const inject = ['slots', 'locale', 'remote', 'remote.account', 'remoteAccess', 'accountUi'];
@@ -461,6 +511,37 @@ window.__ModuleLoader__.load({
         // The connection dot sits in the same row as the update chip; without the
         // service the balance simply keeps its inline place.
         const connectionState = ctx.get('connection')?.state ?? IDLE_STATE_SOURCE;
+        // The Platform top-up page is an ordinary https link in the account view.
+        // Desktop turns window.open into the system browser; Web opens a new tab.
+        const accountUi = ctx.get('accountUi');
+        const topUpUrl = () => {
+          try {
+            const url = accountUi?.getSnapshot?.()?.view?.links?.topUpUrl;
+            return typeof url === 'string' ? url : undefined;
+          } catch {
+            return undefined;
+          }
+        };
+        const canTopUp = () => {
+          const url = topUpUrl();
+          if (url === undefined) return false;
+          try {
+            return new URL(url).protocol === 'https:';
+          } catch {
+            return false;
+          }
+        };
+        const openTopUp = () => {
+          const url = topUpUrl();
+          if (url === undefined) return;
+          try {
+            const parsed = new URL(url);
+            if (parsed.protocol !== 'https:') return;
+            window.open(parsed.href, '_blank', 'noopener,noreferrer');
+          } catch {
+            // A malformed destination leaves the balance inert.
+          }
+        };
         const slot = ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
           id: 'account-balance',
@@ -473,6 +554,8 @@ window.__ModuleLoader__.load({
               connectionState,
             },
             currentLocale: () => ctx.locale.getSnapshot().active,
+            canTopUp,
+            openTopUp,
           }),
         }, BalanceRow));
         return () => {
