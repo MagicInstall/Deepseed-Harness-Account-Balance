@@ -259,6 +259,61 @@ window.__ModuleLoader__.load({
       return { source, refresh, start, sync };
     }
 
+    const IDLE_STATE_SOURCE = {
+      getSnapshot: () => undefined,
+      subscribe: () => () => {},
+    };
+
+    /**
+     * Whether the shell shows a Desktop update chip beside the account button.
+     * The presentation comes from the same preload bridge the settings shell reads;
+     * browsers and idle Desktops never report one, and a failed read counts as shown
+     * because the shell then renders its retry chip.
+     */
+    function createUpdateOccupancySource() {
+      let snapshot = { occupied: false };
+      const listeners = new Set();
+      const publish = occupied => {
+        if (occupied === snapshot.occupied) return;
+        snapshot = { occupied };
+        for (const listener of [...listeners]) listener();
+      };
+      const carrier = globalThis.dshDesktop;
+      const bridge = carrier?.protocolVersion === 1 ? carrier.updates : undefined;
+      let unsubscribe;
+      if (bridge !== undefined) {
+        const evaluate = presentation => publish(presentation !== undefined && presentation !== null
+          && (presentation.configurationError !== undefined || presentation.phase !== 'idle'));
+        try {
+          unsubscribe = bridge.subscribe?.(evaluate);
+        } catch {
+          publish(true);
+        }
+        try {
+          Promise.resolve(bridge.status?.()).then(evaluate, () => publish(true));
+        } catch {
+          publish(true);
+        }
+      }
+      return {
+        source: {
+          getSnapshot: () => snapshot,
+          subscribe(listener) {
+            listeners.add(listener);
+            return () => { listeners.delete(listener); };
+          },
+        },
+        dispose() {
+          listeners.clear();
+          try {
+            unsubscribe?.();
+          } catch {
+            // A disposed bridge is already detached.
+          }
+        },
+      };
+    }
+
     // The account row belongs to the official account plugin and exposes no inline
     // seat, so the balance is placed on that row from the footer-action row that sits
     // directly above it. The wrapper reserves no height and pins to the bottom of the
@@ -307,6 +362,26 @@ window.__ModuleLoader__.load({
       whiteSpace: 'nowrap',
     };
 
+    // When the right end of the account row holds the Desktop update chip or the
+    // connection dot, the balance takes its own line above the row instead of
+    // covering a status control. It keeps the inline right edge so it does not jump
+    // sideways when a status control appears or goes away.
+    const stackedStyle = {
+      boxSizing: 'border-box',
+      display: 'flex',
+      alignItems: 'baseline',
+      justifyContent: 'flex-end',
+      gap: '6px',
+      width: '100%',
+      minWidth: 0,
+      padding: '4px var(--dsh-sidebar-row-padding, 12px) 6px',
+      fontSize: '12px',
+      lineHeight: '16px',
+      color: 'var(--dsw-alias-label-secondary)',
+      userSelect: 'none',
+      WebkitUserSelect: 'none',
+    };
+
     // The pill takes no pointer events, so the failure reason travels with the row
     // as text a screen reader still reads.
     const srOnlyStyle = {
@@ -321,41 +396,49 @@ window.__ModuleLoader__.load({
     /**
      * Balance shown at the right end of the account row, beside the account name.
      * It is presentational: the account menu still owns sign-in and sign-out, the
-     * 56px rail hides it, and the pill does not take pointer events.
+     * 56px rail hides it, and the pill does not take pointer events. When the row's
+     * right end holds the update chip or the connection dot, the balance moves to its
+     * own line above the row so no status control is covered.
      */
-    function BalanceRow({ wide, t, useBalance, currentLocale }) {
+    function BalanceRow({ wide, t, useBalance, useUpdateOccupied, useConnectionState, currentLocale }) {
       const state = useBalance(value => value);
+      const updateOccupied = useUpdateOccupied(value => value.occupied);
+      const connection = useConnectionState(value => value);
       if (!wide) return null;
       if (state.status === 'loading' || state.status === 'signed-out') return null;
 
-      if (state.status !== 'ready') {
-        return h('div', { style: wrapperStyle },
-          h('div', { style: pillStyle },
-            h('span', { style: labelStyle }, t('label')),
-            h('span', { style: amountStyle }, '—'),
-            h('span', { style: srOnlyStyle }, t('unavailable'))));
-      }
-
-      const locale = currentLocale();
-      const wallets = Array.isArray(state.wallets) ? state.wallets : [];
-      const bonusWallets = Array.isArray(state.bonusWallets) ? state.bonusWallets : [];
-      const primary = primaryWallet(wallets);
-      const bonus = bonusWallets.find(positive) ?? null;
+      const occupied = updateOccupied
+        || connection === 'connecting'
+        || connection === 'disconnected';
 
       let label = t('label');
-      let amount = primary === null ? null : formatWallet(primary, locale);
-      // A wallet list without a recharge balance is not a failure: show bonus credit
-      // under its own label instead of the dash that marks a failed read.
-      if (amount === null && bonus !== null) {
-        label = t('bonus');
-        amount = formatWallet(bonus, locale);
+      let amount = '—';
+      let failed = state.status !== 'ready';
+      if (!failed) {
+        const locale = currentLocale();
+        const wallets = Array.isArray(state.wallets) ? state.wallets : [];
+        const bonusWallets = Array.isArray(state.bonusWallets) ? state.bonusWallets : [];
+        const primary = primaryWallet(wallets);
+        const bonus = bonusWallets.find(positive) ?? null;
+        amount = primary === null ? null : formatWallet(primary, locale);
+        // A wallet list without a recharge balance is not a failure: show bonus credit
+        // under its own label instead of the dash that marks a failed read.
+        if (amount === null && bonus !== null) {
+          label = t('bonus');
+          amount = formatWallet(bonus, locale);
+        }
+        if (amount === null) return null;
+        failed = false;
       }
-      if (amount === null) return null;
 
-      return h('div', { style: wrapperStyle },
-        h('div', { style: pillStyle },
-          h('span', { style: labelStyle }, label),
-          h('span', { style: amountStyle }, amount)));
+      const content = [
+        h('span', { style: labelStyle }, label),
+        h('span', { style: amountStyle }, amount),
+      ];
+      if (failed) content.push(h('span', { style: srOnlyStyle }, t('unavailable')));
+
+      if (occupied) return h('div', { style: stackedStyle }, content);
+      return h('div', { style: wrapperStyle }, h('div', { style: pillStyle }, content));
     }
 
     const inject = ['slots', 'locale', 'remote', 'remote.account', 'remoteAccess', 'accountUi'];
@@ -374,13 +457,21 @@ window.__ModuleLoader__.load({
         const offAccount = ctx.on('account-ui/change', () => store.sync());
         document.addEventListener('visibilitychange', refreshWhenVisible);
         window.addEventListener('focus', refreshWhenVisible);
+        const updateOccupancy = createUpdateOccupancySource();
+        // The connection dot sits in the same row as the update chip; without the
+        // service the balance simply keeps its inline place.
+        const connectionState = ctx.get('connection')?.state ?? IDLE_STATE_SOURCE;
         const slot = ctx.slots.inject('sidebar.footer.action', () => ctx.slots.register({
           name: 'sidebar.footer.action',
           id: 'account-balance',
           order: 100,
           locale: NS,
           inject: () => ({
-            hooks: { balance: store.source },
+            hooks: {
+              balance: store.source,
+              updateOccupied: updateOccupancy.source,
+              connectionState,
+            },
             currentLocale: () => ctx.locale.getSnapshot().active,
           }),
         }, BalanceRow));
@@ -388,6 +479,7 @@ window.__ModuleLoader__.load({
           slot();
           offReset();
           offAccount();
+          updateOccupancy.dispose();
           document.removeEventListener('visibilitychange', refreshWhenVisible);
           window.removeEventListener('focus', refreshWhenVisible);
           stop();
