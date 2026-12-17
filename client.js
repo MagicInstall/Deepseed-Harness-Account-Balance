@@ -593,29 +593,26 @@ window.__ModuleLoader__.load({
     };
 
     // When the right end of the account row holds the Desktop update chip or the
-    // connection dot, the balance takes its own line above the row instead of
-    // covering a status control. It keeps the inline right edge so it does not jump
-    // sideways when a status control appears or goes away.
-    const stackedStyle = {
-      ...pillLayout,
-      boxSizing: 'border-box',
-      justifyContent: 'flex-end',
-      width: '100%',
-      minWidth: 0,
-      padding: '4px var(--dsh-sidebar-row-padding, 12px) 6px',
-    };
-
-    const stackedButtonStyle = {
-      ...pillLayout,
-      margin: 0,
-      padding: 0,
-      border: 0,
-      background: 'transparent',
-      color: 'inherit',
-      fontFamily: 'inherit',
-      textAlign: 'left',
-      appearance: 'none',
-      cursor: 'pointer',
+    // connection dot, the balance shrinks to a caption directly below that control
+    // instead of taking a line of its own. The account row puts a 28px chip centred
+    // in 44px after a 4px top margin, so the chip ends 40px below the wrapper's top
+    // edge; the 10px caption starts there and ends at 52px, inside the row's 4px
+    // bottom margin. It takes no layout height and does not take clicks while small.
+    const compactStyle = {
+      position: 'absolute',
+      top: '40px',
+      right: '12px',
+      zIndex: 1,
+      display: 'flex',
+      alignItems: 'baseline',
+      gap: '4px',
+      fontSize: '10px',
+      lineHeight: '12px',
+      color: 'var(--dsw-alias-label-secondary)',
+      whiteSpace: 'nowrap',
+      pointerEvents: 'none',
+      userSelect: 'none',
+      WebkitUserSelect: 'none',
     };
 
     // A component-local stylesheet keeps the hover and focus affordance of the
@@ -637,9 +634,9 @@ window.__ModuleLoader__.load({
     /**
      * Balance shown at the right end of the account row, beside the account name.
      * Clicking it opens the Platform top-up page; the account menu still owns sign-in,
-     * sign-out, and the rest of the row. The 56px rail hides it, and when the row's
-     * right end holds the update chip or the connection dot the balance moves to its
-     * own line above the row so no status control is covered.
+     * sign-out, and the rest of the row. The 56px rail hides it. When the row's right
+     * end holds the update chip or the connection dot, the balance shrinks to a small
+     * caption below that control: no extra row, and not clickable while small.
      */
     function BalanceRow({ wide, t, useBalance, useUpdateOccupied, useConnectionState, currentLocale, canTopUp, openTopUp }) {
       const state = useBalance(value => value);
@@ -690,11 +687,9 @@ window.__ModuleLoader__.load({
       }, content);
 
       if (occupied) {
-        return h(React.Fragment, null,
-          interactive ? h('style', { key: 'hover' }, HOVER_STYLE) : null,
-          h('div', { style: stackedStyle }, interactive
-            ? button(stackedButtonStyle)
-            : h('span', { style: pillLayout }, content)));
+        // Small caption under the update chip or connection dot: no extra row and,
+        // as requested for the reduced size, no click target.
+        return h('div', { style: wrapperStyle }, h('div', { style: compactStyle }, content));
       }
       return h('div', { style: wrapperStyle },
         interactive ? h('style', { key: 'hover' }, HOVER_STYLE) : null,
