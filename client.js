@@ -12,12 +12,16 @@ window.__ModuleLoader__.load({
       bonus: 'Bonus balance',
       unavailable: 'Balance is unavailable right now',
       topUp: 'Open the top-up page',
+      costSessionTitle: 'Estimated token cost of this session (including subagents), at DeepSeek public list prices. Actual billing may differ.',
+      costWorkspaceTitle: 'Estimated token cost of this workspace (including subagent sessions), at DeepSeek public list prices. Actual billing may differ.',
     };
     const zh = {
       label: '余额',
       bonus: '赠送余额',
       unavailable: '暂时无法读取余额',
       topUp: '打开充值页面',
+      costSessionTitle: '本会话估算费用（含子代理会话），按 DeepSeek 公开 API 牌价估算，实际账单为准',
+      costWorkspaceTitle: '本工作区估算费用（含子代理会话），按 DeepSeek 公开 API 牌价估算，实际账单为准',
     };
 
     /** Format one Platform wallet amount as currency text with two fraction digits. */
@@ -33,6 +37,22 @@ window.__ModuleLoader__.load({
       } catch {
         return `${value.toFixed(2)} ${currency}`;
       }
+    }
+
+    /** Format an estimated CNY cost for the compact sidebar labels. */
+    function formatEstimatedCost(value, locale) {
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+      if (value > 0 && value < 0.005) return '<¥0.01';
+      let formatted;
+      try {
+        formatted = new Intl.NumberFormat(locale, {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format(value);
+      } catch {
+        formatted = value.toFixed(2);
+      }
+      return `¥${formatted}`;
     }
 
     const AMOUNT_GRAMMAR = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
@@ -259,6 +279,196 @@ window.__ModuleLoader__.load({
       };
 
       return { source, refresh, start, sync };
+    }
+
+    const COST_ROUTE = '/plugins/account-balance/costs';
+    const COST_WORKSPACE_ATTRIBUTE = 'data-account-balance-workspace-cost';
+    const COST_SESSION_ATTRIBUTE = 'data-account-balance-session-cost';
+
+    /**
+     * Read and poll the Host's local estimated-cost map. The Host half reads
+     * the durable Session logs, so this store only handles browser delivery
+     * and the workspace-row decoration (the workspace row has no slot after
+     * its title).
+     */
+    function createCostStore(ctx, t) {
+      let snapshot = { status: 'loading', sessions: {}, workspaces: {} };
+      const listeners = new Set();
+      let stopped = false;
+      let inFlight;
+      let timer;
+      let decorateTimer;
+      let observer;
+
+      const source = {
+        getSnapshot: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+      };
+
+      function scheduleWorkspaceDecoration() {
+        if (stopped || decorateTimer !== undefined) return;
+        decorateTimer = window.setTimeout(() => {
+          decorateTimer = undefined;
+          if (!stopped) decorateWorkspaceRows();
+        }, 50);
+      }
+
+      function decorateWorkspaceRows() {
+        if (snapshot.status !== 'ready') return;
+        const locale = ctx.locale.getSnapshot().active;
+        for (const row of document.querySelectorAll('[data-row-key^="workspace:"]')) {
+          const workspaceId = row.getAttribute('data-row-key').slice('workspace:'.length);
+          const amount = formatEstimatedCost(snapshot.workspaces[workspaceId]?.cost, locale);
+          const text = Array.from(row.children).find(child => (
+            child.tagName === 'SPAN' && child.querySelector(':scope > span') !== null
+          ));
+          if (text === undefined) continue;
+          let badge = text.querySelector(`:scope > [${COST_WORKSPACE_ATTRIBUTE}]`);
+          if (amount === null) {
+            if (badge !== null) badge.remove();
+            continue;
+          }
+          // The project title container is a column by default. Like the
+          // sibling sync plugin's workspace badge, lay it out as one row so
+          // the estimate reads directly after the title.
+          if (text.style.flexDirection !== 'row') {
+            text.style.flexDirection = 'row';
+            text.style.alignItems = 'center';
+            text.style.gap = '4px';
+          }
+          if (badge === null) {
+            if (text.firstElementChild === null) continue;
+            badge = document.createElement('span');
+            badge.setAttribute(COST_WORKSPACE_ATTRIBUTE, '');
+            badge.className = 'dsh-account-balance dsh-account-balance-cost';
+            badge.style.cssText = [
+              'flex:none',
+              'margin-left:auto',
+              'font-size:10px',
+              'line-height:16px',
+              'white-space:nowrap',
+              'font-variant-numeric:tabular-nums',
+              'font-feature-settings:"tnum"',
+              'color:var(--dsw-alias-label-tertiary)',
+              'pointer-events:none',
+            ].join(';');
+          }
+          // Keep the cost at the far right of the workspace title row, after
+          // any sibling badge (such as the session-sync cloud) that may have
+          // been appended there. `margin-left:auto` aligns all workspaces' costs
+          // to the same right edge.
+          if (text.lastElementChild !== badge) text.appendChild(badge);
+          if (badge.textContent !== amount) badge.textContent = amount;
+          const label = `${amount} · ${t('costWorkspaceTitle')}`;
+          if (badge.title !== label) badge.title = label;
+          if (badge.getAttribute('aria-label') !== label) badge.setAttribute('aria-label', label);
+        }
+      }
+
+      async function refresh() {
+        if (stopped) return;
+        if (inFlight !== undefined) {
+          await inFlight;
+          return;
+        }
+        inFlight = (async () => {
+          try {
+            // The route is behind the Host's default live-Peer authentication,
+            // so an already-open page can poll it without a page-injected token.
+            const response = await fetch(COST_ROUTE, {
+              method: 'GET',
+              credentials: 'same-origin',
+              cache: 'no-store',
+            });
+            if (!response.ok) return;
+            const data = await response.json();
+            if (stopped || data === null || typeof data !== 'object') return;
+            const sessions = data.sessions !== null && typeof data.sessions === 'object' ? data.sessions : {};
+            const workspaces = data.workspaces !== null && typeof data.workspaces === 'object' ? data.workspaces : {};
+            const fingerprint = JSON.stringify([sessions, workspaces]);
+            if (snapshot.status === 'ready' && snapshot.fingerprint === fingerprint) return;
+            snapshot = { status: 'ready', sessions, workspaces, fingerprint };
+            for (const listener of [...listeners]) listener();
+            scheduleWorkspaceDecoration();
+          } catch {
+            // Keep the previous good snapshot; the next poll retries.
+          }
+        })();
+        try {
+          await inFlight;
+        } finally {
+          inFlight = undefined;
+        }
+      }
+
+      function start() {
+        if (stopped) return () => {};
+        const root = document.body ?? document.documentElement;
+        if (root !== null) {
+          observer = new MutationObserver(scheduleWorkspaceDecoration);
+          observer.observe(root, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['data-row-key'],
+          });
+        }
+        const offLocale = typeof ctx.locale.subscribe === 'function'
+          ? ctx.locale.subscribe(scheduleWorkspaceDecoration)
+          : undefined;
+        const refreshWhenVisible = () => {
+          if (document.visibilityState === 'visible') void refresh();
+        };
+        window.addEventListener('focus', refreshWhenVisible);
+        document.addEventListener('visibilitychange', refreshWhenVisible);
+        void refresh();
+        timer = window.setInterval(refreshWhenVisible, 5000);
+        scheduleWorkspaceDecoration();
+        return () => {
+          stopped = true;
+          if (timer !== undefined) window.clearInterval(timer);
+          if (decorateTimer !== undefined) window.clearTimeout(decorateTimer);
+          observer?.disconnect();
+          offLocale?.();
+          window.removeEventListener('focus', refreshWhenVisible);
+          document.removeEventListener('visibilitychange', refreshWhenVisible);
+          for (const badge of document.querySelectorAll(`[${COST_WORKSPACE_ATTRIBUTE}]`)) badge.remove();
+          listeners.clear();
+        };
+      }
+
+      return { source, refresh, start };
+    }
+
+    function SessionCostBadge({ sessionId, useCost, t, currentLocale }) {
+      const snapshot = useCost(value => value);
+      if (snapshot.status !== 'ready') return null;
+      const entry = snapshot.sessions[sessionId];
+      const amount = formatEstimatedCost(entry?.cost, currentLocale());
+      if (amount === null) return null;
+      const label = `${amount} · ${t('costSessionTitle')}`;
+      return h('span', {
+        className: 'dsh-account-balance dsh-account-balance-cost',
+        [COST_SESSION_ATTRIBUTE]: '',
+        title: label,
+        'aria-label': label,
+        style: {
+          order: -1,
+          flex: 'none',
+          display: 'inline-flex',
+          alignItems: 'center',
+          whiteSpace: 'nowrap',
+          fontSize: '10px',
+          lineHeight: '16px',
+          color: 'var(--dsw-alias-label-tertiary)',
+          fontVariantNumeric: 'tabular-nums',
+          fontFeatureSettings: '"tnum"',
+          pointerEvents: 'none',
+        },
+      }, amount);
     }
 
     const IDLE_STATE_SOURCE = {
@@ -500,6 +710,8 @@ window.__ModuleLoader__.load({
       ctx.remoteAccess.whenAccess('account/watch', () => {
         const store = createBalanceStore(ctx);
         const stop = store.start();
+        const costStore = createCostStore(ctx, t);
+        const stopCost = costStore.start();
         const refreshWhenVisible = () => {
           if (document.visibilityState === 'visible') store.refresh();
         };
@@ -558,13 +770,25 @@ window.__ModuleLoader__.load({
             openTopUp,
           }),
         }, BalanceRow));
+        const costSlot = ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register({
+          name: 'sidebar.session.row.trailing',
+          id: 'account-balance-cost',
+          order: 20,
+          locale: NS,
+          inject: () => ({
+            hooks: { cost: costStore.source },
+            currentLocale: () => ctx.locale.getSnapshot().active,
+          }),
+        }, SessionCostBadge));
         return () => {
           slot();
+          costSlot();
           offReset();
           offAccount();
           updateOccupancy.dispose();
           document.removeEventListener('visibilitychange', refreshWhenVisible);
           window.removeEventListener('focus', refreshWhenVisible);
+          stopCost();
           stop();
         };
       });

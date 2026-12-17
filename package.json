@@ -1,9 +1,9 @@
 {
   "name": "@local/account-balance",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Shows the signed-in DeepSeek account balance at the sidebar foot.",
+  "description": "Shows the signed-in DeepSeek account balance at the sidebar foot and estimates token cost on workspace and session rows.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -27,7 +27,8 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-sidebar"
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
   }
